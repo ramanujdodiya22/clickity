@@ -47,6 +47,8 @@ const ID_STARTUP: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_VOLUME: usize = 1000; // + percent
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Passed by the Run entry so a sign-in start stays in the tray.
+const BACKGROUND_ARG: &str = "--background";
 
 struct App {
     tx: Sender<Msg>,
@@ -517,7 +519,8 @@ unsafe fn set_start_with_windows(on: bool) {
         };
         let mut command = OsString::from("\"");
         command.push(exe);
-        command.push("\"");
+        command.push("\" ");
+        command.push(BACKGROUND_ARG);
         let value = wide(command);
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -917,8 +920,10 @@ unsafe extern "system" fn window_proc(
 
 pub fn run() {
     // A zip passed on the command line (or dropped onto the .exe).
+    let background = std::env::args_os().any(|a| a == BACKGROUND_ARG);
     let argument = std::env::args_os()
-        .nth(1)
+        .skip(1)
+        .find(|a| a != BACKGROUND_ARG)
         .map(PathBuf::from)
         .map(|p| std::path::absolute(&p).unwrap_or(p));
     unsafe {
@@ -995,8 +1000,10 @@ pub fn run() {
         SetWindowLongPtrW(window, GWLP_USERDATA, app as isize);
         tray(window, &*app, NIM_ADD);
 
-        sync_ui(app);
-        ui::show(window);
+        // Entries written by older versions lack the flag: rewrite them.
+        if starts_with_windows() {
+            set_start_with_windows(true);
+        }
         if let Some(path) = argument {
             load_auto(app, path);
         } else {
@@ -1009,6 +1016,13 @@ pub fn run() {
             }
         }
         tray(window, &*app, NIM_MODIFY);
+        // A sign-in start stays in the tray once the remembered pack is
+        // back; with nothing to play, open the window so a pack can be chosen.
+        sync_ui(app);
+        let nothing_loaded = (*app).pack_path.is_none() && (*app).mouse_pack_path.is_none();
+        if !background || nothing_loaded {
+            ui::show(window);
+        }
         start_keyboard_hook();
         start_mouse_hook();
 
