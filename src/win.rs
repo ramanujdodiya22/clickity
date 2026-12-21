@@ -1,20 +1,29 @@
 //! Windows front end: a tray icon, the window, and a low-level keyboard hook.
 //! The hook also sees keys Windows keeps for itself, such as Tab in Alt+Tab.
 
-use crate::audio::{self, Msg, VOLUME};
+use crate::audio::{self, Msg, MOUSE_VOLUME, PITCH_VARIATION, SYNTH_RELEASE, VOLUME};
 use crate::{keys, pack, ui};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc::Sender, Arc, OnceLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,7 +42,8 @@ const WM_UPDATE_DONE: u32 = WM_APP + 13; // wparam: 1 downloaded, 0 failed
 const WM_UPDATE_RESULT: u32 = WM_APP + 10; // wparam: 0 failed, 1 current, 2 available; lparam: Box<String> "version\nurl"
 const ID_WINDOW: usize = 5;
 const DAY_SECS: u64 = 86_400;
-const RELEASES_API: &str = "/repos/frypan05/clickity/releases/latest";
+// Updates and the pack collection come from this GitHub repository.
+const RELEASES_API: &str = "/repos/ramanujdodiya22/clickity/releases/latest";
 
 static KEYS: OnceLock<Sender<Msg>> = OnceLock::new();
 static MUTED: AtomicBool = AtomicBool::new(false);
@@ -49,6 +59,36 @@ const ID_VOLUME: usize = 1000; // + percent
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Passed by the Run entry so a sign-in start stays in the tray.
 const BACKGROUND_ARG: &str = "--background";
+pub const WM_MOUSE_VOLUME: u32 = WM_APP + 14; // wparam carries the percent
+pub const WM_TOGGLE_PITCH: u32 = WM_APP + 15;
+pub const WM_TOGGLE_RELEASE: u32 = WM_APP + 16;
+pub const WM_BROWSE_PACKS: u32 = WM_APP + 17;
+const WM_CATALOG: u32 = WM_APP + 18; // wparam: 1 fetched; lparam: Box<Vec<(name, url)>>
+const WM_PACK_DOWNLOADED: u32 = WM_APP + 19; // wparam: 1 ok; lparam: Box<PathBuf>
+pub const WM_CHOOSE_MUTED_APPS: u32 = WM_APP + 20;
+pub const WM_CHOOSE_APP_PACKS: u32 = WM_APP + 21;
+pub const WM_IMPORT: u32 = WM_APP + 22; // lparam: Box<Vec<PathBuf>>
+pub const WM_DROP_PICK: u32 = WM_APP + 23; // wparam: item; lparam: purpose
+pub const WM_DROP_HOVER: u32 = WM_APP + 24; // wparam: item; lparam: purpose
+/// The packs in the repository's assets folder, as GitHub lists them.
+const CATALOG_API: &str = "/repos/ramanujdodiya22/clickity/contents/assets";
+const HOTKEY_MUTE: i32 = 1;
+const TIMER_STATS: usize = 1;
+const STATS_EVERY_MS: u32 = 60_000;
+const ID_KB_PACK: usize = 2000; // + index in the tray's keyboard pack list
+const ID_MOUSE_PACK: usize = 3000;
+const PACK_IDS: usize = 1000; // room for each tray pack list
+const MAX_APPS: usize = 40;
+
+static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// Set while an app on the muted list is in front.
+static APP_MUTED: AtomicBool = AtomicBool::new(false);
+static BROWSING: AtomicBool = AtomicBool::new(false);
+/// Key presses not yet added to the saved daily counts.
+static TODAY_KEYS: AtomicU32 = AtomicU32::new(0);
+/// Presses per second over the last minute, for the typing speed.
+static MINUTE_KEYS: [AtomicU32; 60] = [const { AtomicU32::new(0) }; 60];
+static MINUTE_SECS: [AtomicU64; 60] = [const { AtomicU64::new(0) }; 60];
 
 struct App {
     tx: Sender<Msg>,
@@ -61,6 +101,24 @@ struct App {
     auto_update: bool,
     update_version: String, // empty unless a newer release is known
     update_url: String,
+    kb_pack: Option<Arc<pack::Pack>>, // the chosen keyboard pack, loaded
+    active_kb: Option<PathBuf>,       // the keyboard pack playing now
+    app_pack_cache: HashMap<PathBuf, Arc<pack::Pack>>,
+    kinds: HashMap<PathBuf, (bool, bool)>, // (keyboard, mouse) per pack
+    preview: Option<(PathBuf, Arc<pack::Pack>)>,
+    menu_items: Vec<(usize, PathBuf)>, // packs in the open menu, for previews
+    previewed: usize,
+    muted_apps: Vec<String>,           // lower-case exe names
+    app_packs: Vec<(String, PathBuf)>, // exe name, its keyboard pack
+    foreground: String,
+    hotkey_ok: bool,
+    stats_day: String,        // YYYY-MM-DD, local
+    stats: Vec<(String, u32)>, // saved keys per day
+    // What the open settings drop-down lists, by item index.
+    drop_paths: Vec<Option<PathBuf>>, // packs; None is "Browse" or "Same as"
+    drop_apps: Vec<String>,
+    drop_catalog: Vec<(String, String)>, // file name, download URL
+    pending_app: String,                 // the app whose pack is being chosen
 }
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -80,13 +138,24 @@ fn check_is_due(last_check: u64) -> bool {
 
 /// Pushes the tray-owned state into the settings window.
 unsafe fn sync_ui(app: *const App) {
-    ui::sync(
-        MUTED.load(Ordering::Relaxed),
-        starts_with_windows(),
-        VOLUME.load(Ordering::Relaxed),
-        (*app).auto_update,
-        (*app).last_check,
-    );
+    let app_packs: Vec<String> = (*app)
+        .app_packs
+        .iter()
+        .map(|(exe, path)| format!("{exe}: {}", pack_label(path)))
+        .collect();
+    ui::sync(ui::Settings {
+        muted: MUTED.load(Ordering::Relaxed),
+        startup: starts_with_windows(),
+        volume: VOLUME.load(Ordering::Relaxed),
+        mouse_volume: MOUSE_VOLUME.load(Ordering::Relaxed).min(200),
+        auto_update: (*app).auto_update,
+        last_check: (*app).last_check,
+        pitch: PITCH_VARIATION.load(Ordering::Relaxed),
+        release: SYNTH_RELEASE.load(Ordering::Relaxed),
+        hotkey: (*app).hotkey_ok,
+        muted_apps: (*app).muted_apps.join(", "),
+        app_packs: app_packs.join(", "),
+    });
 }
 
 /// Parses the GitHub latest-release JSON into (version without the leading
@@ -138,6 +207,11 @@ pub(crate) fn is_newer(remote: &str, local: &str) -> bool {
 /// One WinHTTP GET of the latest-release JSON. No new dependency, and it
 /// runs on its own thread so typing never waits on the network.
 unsafe fn fetch_latest_release() -> Option<(String, String)> {
+    parse_release_json(&github_api(RELEASES_API)?)
+}
+
+/// One WinHTTP GET to api.github.com: the response body, None on failure.
+unsafe fn github_api(api_path: &str) -> Option<String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let agent = wide(format!("Clickity/{}", env!("CARGO_PKG_VERSION")));
     let session = WinHttpOpen(
@@ -158,7 +232,7 @@ unsafe fn fetch_latest_release() -> Option<(String, String)> {
         return None;
     }
     let verb = wide("GET");
-    let path = wide(RELEASES_API);
+    let path = wide(api_path);
     let request = WinHttpOpenRequest(
         connect,
         verb.as_ptr(),
@@ -200,7 +274,7 @@ unsafe fn fetch_latest_release() -> Option<(String, String)> {
     if !received {
         return None;
     }
-    parse_release_json(&String::from_utf8_lossy(&body))
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Runs one check on a thread and posts WM_UPDATE_RESULT back to the
@@ -448,10 +522,13 @@ unsafe fn install(app: *mut App, p: pack::Pack, path: PathBuf, mouse: bool) -> b
         ui::set_mouse_pack(&(*app).mouse_pack_name, Some(&path));
     } else {
         (*app).pack_name = p.name.clone();
-        let _ = (*app).tx.send(Msg::LoadKb(Arc::new(p)));
+        (*app).kb_pack = Some(Arc::new(p));
         (*app).pack_path = Some(path.clone());
+        (*app).active_kb = None;
         crate::persist::remember_keyboard(&path);
         ui::set_keyboard_pack(&(*app).pack_name, Some(&path));
+        // Plays it now, unless the app in front has a pack of its own.
+        apply_app_rules(app);
     }
     true
 }
@@ -481,48 +558,273 @@ unsafe fn load_auto(app: *mut App, path: PathBuf) -> bool {
     }
 }
 
+// What a drop-down in the settings window is choosing; echoed back by ui.
+const DROP_KB_PACK: u32 = 1;
+const DROP_MOUSE_PACK: u32 = 2;
+const DROP_MUTED_APPS: u32 = 3;
+const DROP_APP_LIST: u32 = 4;
+const DROP_APP_PACK: u32 = 5;
+const DROP_CATALOG: u32 = 6;
+
+/// "Creamy-Thock.zip" reads "Creamy Thock".
+fn pack_label(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().replace(['-', '_'], " "))
+        .unwrap_or_default()
+}
+
 /// The packs the installer puts in the `sounds` folder beside the exe.
-fn bundled_packs() -> Vec<PathBuf> {
-    let Some(dir) = std::env::current_exe()
+fn bundled_dir() -> Option<PathBuf> {
+    std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("sounds")))
-    else {
-        return Vec::new();
-    };
-    let mut packs: Vec<PathBuf> = std::fs::read_dir(dir)
+}
+
+/// The bundled packs and the user's own, one per file name, by name.
+fn all_packs() -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut packs: Vec<PathBuf> = [bundled_dir(), crate::persist::user_packs_dir()]
         .into_iter()
         .flatten()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten())
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")))
+        .filter(|p| seen.insert(p.file_name().map(|n| n.to_string_lossy().to_lowercase())))
         .collect();
-    packs.sort();
+    packs.sort_by_key(|p| pack_label(p).to_lowercase());
     packs
 }
 
-/// A drop-down at the cursor: the bundled packs, then "Browse…" for any
-/// other zip. `current` is ticked.
-unsafe fn pick_pack(owner: HWND, current: Option<&PathBuf>) -> Option<PathBuf> {
-    const ID_BROWSE: usize = 1;
-    const ID_FIRST_PACK: usize = 2;
-    let packs = bundled_packs();
-    let popup = CreatePopupMenu();
-    for (i, path) in packs.iter().enumerate() {
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().replace(['-', '_'], " "))
-            .unwrap_or_default();
-        let checked = if current == Some(path) { MF_CHECKED } else { 0 };
-        AppendMenuW(
-            popup,
-            MF_STRING | checked,
-            ID_FIRST_PACK + i,
-            wide(name).as_ptr(),
+/// The packs that define keyboard keys (or, for `mouse`, mouse buttons).
+/// A pack whose config cannot be read is offered in both lists.
+unsafe fn matching_packs(app: *mut App, mouse: bool) -> Vec<PathBuf> {
+    all_packs()
+        .into_iter()
+        .filter(|p| {
+            let (kb, ms) = *(*app)
+                .kinds
+                .entry(p.clone())
+                .or_insert_with(|| pack::kinds(p).unwrap_or((true, true)));
+            if mouse {
+                ms
+            } else {
+                kb
+            }
+        })
+        .collect()
+}
+
+/// Plays a sample of a pack without loading it as the keyboard or mouse pack.
+unsafe fn preview(app: *mut App, path: PathBuf) {
+    let cached = (*app)
+        .preview
+        .as_ref()
+        .filter(|(p, _)| *p == path)
+        .map(|(_, pack)| pack.clone());
+    let pack = match cached {
+        Some(pack) => pack,
+        None => match pack::load(&path) {
+            Ok(p) => {
+                let pack = Arc::new(p);
+                (*app).preview = Some((path, pack.clone()));
+                pack
+            }
+            Err(_) => return,
+        },
+    };
+    let _ = (*app).tx.send(Msg::Preview(pack));
+}
+
+/// The pack drop-down under "Keyboard pack" or "Mouse pack".
+unsafe fn open_pack_dropdown(app: *mut App, mouse: bool) {
+    let packs = matching_packs(app, mouse);
+    let current = if mouse {
+        (*app).mouse_pack_path.clone()
+    } else {
+        (*app).pack_path.clone()
+    };
+    let mut items: Vec<ui::DropItem> = packs
+        .iter()
+        .map(|p| ui::DropItem::new(pack_label(p)).checked(current.as_ref() == Some(p)))
+        .collect();
+    items.push(ui::DropItem::new("Browse for a ZIP…").separated(!packs.is_empty()));
+    (*app).drop_paths = packs.into_iter().map(Some).collect();
+    (*app).drop_paths.push(None);
+    let (purpose, row) = if mouse {
+        (DROP_MOUSE_PACK, "Mouse pack")
+    } else {
+        (DROP_KB_PACK, "Keyboard pack")
+    };
+    ui::open_dropdown(purpose, row, items, false);
+}
+
+/// Programs with a visible window now, plus `extra`, sorted, at most MAX_APPS.
+unsafe fn app_choices(extra: Vec<String>) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    EnumWindows(Some(collect_window), &mut list as *mut Vec<String> as LPARAM);
+    for e in extra {
+        if !list.contains(&e) {
+            list.push(e);
+        }
+    }
+    list.sort();
+    list.truncate(MAX_APPS);
+    list
+}
+
+unsafe extern "system" fn collect_window(window: HWND, list: LPARAM) -> BOOL {
+    let list = &mut *(list as *mut Vec<String>);
+    if IsWindowVisible(window) != 0
+        && GetWindowTextLengthW(window) > 0
+        && GetWindow(window, GW_OWNER).is_null()
+    {
+        if let Some(exe) = exe_of(window) {
+            if exe != "clickity.exe" && !list.contains(&exe) {
+                list.push(exe);
+            }
+        }
+    }
+    1
+}
+
+/// A checklist of open apps; ticked ones silence Clickity while in front.
+unsafe fn open_muted_apps_dropdown(app: *mut App) {
+    let apps = app_choices((*app).muted_apps.clone());
+    let items = apps
+        .iter()
+        .map(|exe| ui::DropItem::new(exe.as_str()).checked((*app).muted_apps.contains(exe)))
+        .collect();
+    (*app).drop_apps = apps;
+    ui::open_dropdown(DROP_MUTED_APPS, "Muted apps", items, true);
+}
+
+/// First step of a per-app pack: which app.
+unsafe fn open_app_list_dropdown(app: *mut App) {
+    let configured = (*app).app_packs.iter().map(|(e, _)| e.clone()).collect();
+    let apps = app_choices(configured);
+    let items = apps
+        .iter()
+        .map(|exe| {
+            let own = (*app).app_packs.iter().find(|(e, _)| e == exe);
+            ui::DropItem::new(exe.as_str())
+                .checked(own.is_some())
+                .detail(own.map(|(_, p)| pack_label(p)).unwrap_or_default())
+        })
+        .collect();
+    (*app).drop_apps = apps;
+    ui::open_dropdown(DROP_APP_LIST, "Per-app packs", items, false);
+}
+
+/// Second step: the keyboard pack for `exe`, or the default one.
+unsafe fn open_app_pack_dropdown(app: *mut App, exe: String) {
+    let packs = matching_packs(app, false);
+    let current = (*app)
+        .app_packs
+        .iter()
+        .find(|(e, _)| *e == exe)
+        .map(|(_, p)| p.clone());
+    let mut items =
+        vec![ui::DropItem::new("Same as keyboard pack").checked(current.is_none())];
+    for (i, p) in packs.iter().enumerate() {
+        items.push(
+            ui::DropItem::new(pack_label(p))
+                .checked(current.as_ref() == Some(p))
+                .separated(i == 0),
         );
     }
-    if !packs.is_empty() {
-        AppendMenuW(popup, MF_SEPARATOR, 0, null());
+    (*app).drop_paths = std::iter::once(None)
+        .chain(packs.into_iter().map(Some))
+        .collect();
+    (*app).pending_app = exe;
+    ui::open_dropdown(DROP_APP_PACK, "Per-app packs", items, false);
+}
+
+unsafe fn save_app_lists(app: *const App) {
+    crate::persist::save_setting("muted-apps", &(*app).muted_apps.join("\n"));
+    let packs: String = (*app)
+        .app_packs
+        .iter()
+        .map(|(exe, path)| format!("{exe}\t{}\n", path.display()))
+        .collect();
+    crate::persist::save_setting("app-packs", &packs);
+}
+
+/// A drop-down item was chosen (or, in a checklist, toggled).
+unsafe fn drop_picked(window: HWND, app: *mut App, purpose: u32, index: usize) {
+    match purpose {
+        DROP_KB_PACK | DROP_MOUSE_PACK => {
+            let mouse = purpose == DROP_MOUSE_PACK;
+            let path = match (*app).drop_paths.get(index) {
+                Some(Some(path)) => Some(path.clone()),
+                Some(None) => choose_zip(menu_owner(window)),
+                None => None,
+            };
+            if let Some(path) = path {
+                load_as(app, path, mouse);
+                tray(window, &*app, NIM_MODIFY);
+            }
+        }
+        DROP_MUTED_APPS => {
+            let Some(exe) = (*app).drop_apps.get(index).cloned() else {
+                return;
+            };
+            match (*app).muted_apps.iter().position(|e| *e == exe) {
+                Some(at) => {
+                    (*app).muted_apps.remove(at);
+                }
+                None => (*app).muted_apps.push(exe),
+            }
+            save_app_lists(app);
+            apply_app_rules(app);
+            sync_ui(app);
+        }
+        DROP_APP_LIST => {
+            if let Some(exe) = (*app).drop_apps.get(index).cloned() {
+                open_app_pack_dropdown(app, exe);
+            }
+        }
+        DROP_APP_PACK => {
+            let exe = (*app).pending_app.clone();
+            let Some(choice) = (*app).drop_paths.get(index).cloned() else {
+                return;
+            };
+            (*app).app_packs.retain(|(e, _)| *e != exe);
+            if let Some(path) = choice {
+                (*app).app_packs.push((exe, path));
+            }
+            save_app_lists(app);
+            apply_app_rules(app);
+            sync_ui(app);
+        }
+        DROP_CATALOG => {
+            let Some((name, url)) = (*app).drop_catalog.get(index).cloned() else {
+                return;
+            };
+            match crate::persist::user_packs_dir() {
+                Some(dir) => {
+                    ui::set_browse_status("Downloading…");
+                    spawn_pack_download(window, url, dir.join(name));
+                }
+                None => message("Couldn't create the packs folder."),
+            }
+        }
+        _ => {}
     }
-    AppendMenuW(popup, MF_STRING, ID_BROWSE, wide("Browse for a ZIP…").as_ptr());
+}
+
+/// The settings window when it is open (it owns pickers), else `window`.
+unsafe fn menu_owner(window: HWND) -> HWND {
+    let settings = ui::window();
+    if settings.is_null() {
+        window
+    } else {
+        settings
+    }
+}
+
+/// Shows a native popup at the cursor (the tray menu) and returns the
+/// chosen id, 0 for none.
+unsafe fn track(owner: HWND, popup: HMENU) -> usize {
     let mut point = POINT { x: 0, y: 0 };
     GetCursorPos(&mut point);
     SetForegroundWindow(owner);
@@ -536,11 +838,339 @@ unsafe fn pick_pack(owner: HWND, current: Option<&PathBuf>) -> Option<PathBuf> {
         null(),
     ) as usize;
     DestroyMenu(popup);
-    match chosen {
-        ID_BROWSE => choose_zip(owner),
-        n if n >= ID_FIRST_PACK => packs.into_iter().nth(n - ID_FIRST_PACK),
-        _ => None,
+    chosen
+}
+
+/// Appends one native item per pack, ids from `base`, recorded for previews.
+unsafe fn add_pack_items(
+    app: *mut App,
+    menu: HMENU,
+    packs: &[PathBuf],
+    current: Option<&PathBuf>,
+    base: usize,
+) {
+    for (i, path) in packs.iter().enumerate() {
+        let checked = if current == Some(path) { MF_CHECKED } else { 0 };
+        AppendMenuW(
+            menu,
+            MF_STRING | checked,
+            base + i,
+            wide(pack_label(path)).as_ptr(),
+        );
+        (*app).menu_items.push((base + i, path.clone()));
     }
+}
+
+/// The lower-case file name of the program that owns `window`.
+unsafe fn exe_of(window: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, &mut pid);
+    if pid == 0 {
+        return None;
+    }
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size)
+        != 0;
+    CloseHandle(process);
+    if !ok {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&buf[..size as usize]));
+    Some(path.file_name()?.to_string_lossy().to_lowercase())
+}
+
+unsafe extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let main = MAIN_WINDOW.load(Ordering::Relaxed) as HWND;
+    let app = GetWindowLongPtrW(main, GWLP_USERDATA) as *mut App;
+    if app.is_null() || window.is_null() {
+        return;
+    }
+    if let Some(exe) = exe_of(window) {
+        (*app).foreground = exe;
+        apply_app_rules(app);
+    }
+}
+
+/// Mutes while a listed app is in front, and plays the app's own keyboard
+/// pack while it is, else the chosen one.
+unsafe fn apply_app_rules(app: *mut App) {
+    let exe = (*app).foreground.clone();
+    APP_MUTED.store((*app).muted_apps.contains(&exe), Ordering::Relaxed);
+    let own = (*app)
+        .app_packs
+        .iter()
+        .find(|(e, _)| *e == exe)
+        .map(|(_, p)| p.clone());
+    let own_pack = own.and_then(|path| {
+        if let Some(p) = (*app).app_pack_cache.get(&path) {
+            return Some((path, p.clone()));
+        }
+        let p = Arc::new(pack::load(&path).ok()?);
+        (*app).app_pack_cache.insert(path.clone(), p.clone());
+        Some((path, p))
+    });
+    let (want, pack) = match own_pack {
+        Some((path, p)) => (Some(path), Some(p)),
+        None => ((*app).pack_path.clone(), (*app).kb_pack.clone()),
+    };
+    if want == (*app).active_kb {
+        return;
+    }
+    if let Some(pack) = pack {
+        let _ = (*app).tx.send(Msg::LoadKb(pack));
+        (*app).active_kb = want;
+    }
+}
+
+/// Copies dropped zips into the user's packs folder and loads the last one.
+unsafe fn import_packs(app: *mut App, paths: Vec<PathBuf>) {
+    let zips: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")))
+        .collect();
+    if zips.is_empty() {
+        return message("Drop a sound pack .zip file to add it.");
+    }
+    let Some(dir) = crate::persist::user_packs_dir() else {
+        return message("Couldn't create the packs folder.");
+    };
+    let mut last = None;
+    for path in zips {
+        if let Err(e) = pack::kinds(&path) {
+            message(&format!("{} is not a sound pack.\n\n{e}", path.display()));
+            continue;
+        }
+        let Some(name) = path.file_name() else { continue };
+        let dest = dir.join(name);
+        if dest != path && std::fs::copy(&path, &dest).is_err() {
+            message(&format!("Could not copy {}.", path.display()));
+            continue;
+        }
+        (*app).kinds.remove(&dest);
+        last = Some(dest);
+    }
+    if let Some(dest) = last {
+        load_auto(app, dest);
+    }
+}
+
+/// Parses the GitHub contents listing into (file name, download URL) for
+/// each zip, refusing names that could leave the packs folder.
+pub(crate) fn parse_catalog(body: &str) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(body)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?;
+            let url = item.get("download_url")?.as_str()?;
+            let safe = name.to_ascii_lowercase().ends_with(".zip")
+                && !name.contains(['/', '\\', ':'])
+                && !name.starts_with('.')
+                && url.starts_with("https://");
+            safe.then(|| (name.to_string(), url.to_string()))
+        })
+        .collect()
+}
+
+fn spawn_catalog_fetch(window: HWND) {
+    if BROWSING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let window = window as usize;
+    std::thread::spawn(move || {
+        let list = unsafe { github_api(CATALOG_API) }.map(|b| parse_catalog(&b));
+        let ok = list.as_ref().is_some_and(|l| !l.is_empty());
+        let boxed = Box::new(list.unwrap_or_default());
+        unsafe {
+            PostMessageW(
+                window as HWND,
+                WM_CATALOG,
+                ok as WPARAM,
+                Box::into_raw(boxed) as LPARAM,
+            );
+        }
+        BROWSING.store(false, Ordering::Relaxed);
+    });
+}
+
+fn spawn_pack_download(window: HWND, url: String, dest: PathBuf) {
+    let window = window as usize;
+    std::thread::spawn(move || {
+        let ok = unsafe { download_asset(&url, &dest) };
+        unsafe {
+            PostMessageW(
+                window as HWND,
+                WM_PACK_DOWNLOADED,
+                ok as WPARAM,
+                Box::into_raw(Box::new(dest)) as LPARAM,
+            );
+        }
+    });
+}
+
+/// Counts one key press for the daily total and the typing speed. Runs on
+/// the hook thread: atomics only.
+fn count_key() {
+    let now = now_unix();
+    let i = (now % 60) as usize;
+    if MINUTE_SECS[i].swap(now, Ordering::Relaxed) != now {
+        MINUTE_KEYS[i].store(0, Ordering::Relaxed);
+    }
+    MINUTE_KEYS[i].fetch_add(1, Ordering::Relaxed);
+    TODAY_KEYS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Today's local date, "YYYY-MM-DD".
+fn today() -> String {
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// Days since 1970-01-01 for a "YYYY-MM-DD" date.
+pub(crate) fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Moves the pending presses into the saved day counts and saves them.
+unsafe fn roll_stats(app: *mut App) {
+    let keys = TODAY_KEYS.swap(0, Ordering::Relaxed);
+    let day = (*app).stats_day.clone();
+    let now = today();
+    if keys == 0 && now == day {
+        return;
+    }
+    if keys > 0 {
+        match (*app).stats.iter_mut().find(|(d, _)| *d == day) {
+            Some((_, n)) => *n = n.saturating_add(keys),
+            None => (*app).stats.push((day, keys)),
+        }
+    }
+    (*app).stats_day = now;
+    let text: String = (*app)
+        .stats
+        .iter()
+        .map(|(d, n)| format!("{d} {n}\n"))
+        .collect();
+    crate::persist::save_setting("stats", &text);
+}
+
+/// Typing numbers for the stats page.
+pub unsafe fn stats() -> ui::Stats {
+    let main = MAIN_WINDOW.load(Ordering::Relaxed) as HWND;
+    let app = GetWindowLongPtrW(main, GWLP_USERDATA) as *const App;
+    let mut s = ui::Stats::default();
+    if app.is_null() {
+        return s;
+    }
+    let today_name = &(*app).stats_day;
+    let today_num = day_number(today_name).unwrap_or(0);
+    for (day, n) in &(*app).stats {
+        s.total += *n as u64;
+        if day == today_name {
+            s.today += *n;
+        }
+        if day_number(day).is_some_and(|d| d > today_num - 7) {
+            s.week += *n;
+        }
+        if *n > s.best {
+            s.best = *n;
+            s.best_day = day.clone();
+        }
+    }
+    let pending = TODAY_KEYS.load(Ordering::Relaxed);
+    s.today += pending;
+    s.week += pending;
+    s.total += pending as u64;
+    if s.today > s.best {
+        s.best = s.today;
+        s.best_day = today_name.clone();
+    }
+    let now = now_unix();
+    let recent: u32 = (0..60)
+        .filter(|&i| now.saturating_sub(MINUTE_SECS[i].load(Ordering::Relaxed)) < 60)
+        .map(|i| MINUTE_KEYS[i].load(Ordering::Relaxed))
+        .sum();
+    s.wpm = recent / 5;
+    s
+}
+
+fn setting_u32(name: &str) -> Option<u32> {
+    crate::persist::setting(name)?.trim().parse().ok()
+}
+
+fn setting_on(name: &str) -> bool {
+    crate::persist::setting(name).is_some_and(|v| v.trim() == "1")
+}
+
+/// Restores the saved sound options, app lists and typing history.
+unsafe fn load_settings(app: *mut App) {
+    if let Some(v) = setting_u32("volume") {
+        VOLUME.store(v.min(200), Ordering::Relaxed);
+    }
+    let mouse = setting_u32("mouse-volume").unwrap_or(VOLUME.load(Ordering::Relaxed));
+    MOUSE_VOLUME.store(mouse.min(200), Ordering::Relaxed);
+    PITCH_VARIATION.store(setting_on("pitch"), Ordering::Relaxed);
+    SYNTH_RELEASE.store(setting_on("release"), Ordering::Relaxed);
+    let text = |name: &str| crate::persist::setting(name).unwrap_or_default();
+    (*app).muted_apps = text("muted-apps")
+        .lines()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    (*app).app_packs = text("app-packs")
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(exe, path)| (exe.trim().to_lowercase(), PathBuf::from(path.trim())))
+        .filter(|(_, path)| path.is_file())
+        .collect();
+    (*app).stats = text("stats")
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter_map(|(day, n)| Some((day.to_string(), n.trim().parse().ok()?)))
+        .collect();
+}
+
+fn save_sound_settings() {
+    let save = crate::persist::save_setting;
+    save("volume", &VOLUME.load(Ordering::Relaxed).to_string());
+    save("mouse-volume", &MOUSE_VOLUME.load(Ordering::Relaxed).to_string());
+    save("pitch", if PITCH_VARIATION.load(Ordering::Relaxed) { "1" } else { "0" });
+    save("release", if SYNTH_RELEASE.load(Ordering::Relaxed) { "1" } else { "0" });
+}
+
+/// True while key sounds should stay silent.
+fn silent() -> bool {
+    MUTED.load(Ordering::Relaxed) || APP_MUTED.load(Ordering::Relaxed)
+}
+
+unsafe fn toggle_mute(window: HWND, app: *mut App) {
+    MUTED.fetch_xor(true, Ordering::Relaxed);
+    sync_ui(app);
+    tray(window, &*app, NIM_MODIFY);
 }
 
 unsafe fn choose_zip(owner: HWND) -> Option<PathBuf> {
@@ -650,9 +1280,27 @@ unsafe fn menu(window: HWND, app: *mut App) {
         );
     };
     item(popup, ID_WINDOW, "Open Clickity", false);
-    item(popup, ID_OPEN, "Open keyboard pack (.zip)...", false);
-    item(popup, ID_OPEN_MOUSE, "Open mouse pack (.zip)...", false);
-    item(popup, ID_MUTE, "Mute", MUTED.load(Ordering::Relaxed));
+    // Pack submenus; hovering a pack previews it (WM_MENUSELECT).
+    for (mouse, label, base, browse) in [
+        (false, "Keyboard pack", ID_KB_PACK, ID_OPEN),
+        (true, "Mouse pack", ID_MOUSE_PACK, ID_OPEN_MOUSE),
+    ] {
+        let packs = matching_packs(app, mouse);
+        let packs = &packs[..packs.len().min(PACK_IDS)];
+        let current = if mouse {
+            (*app).mouse_pack_path.clone()
+        } else {
+            (*app).pack_path.clone()
+        };
+        let sub = CreatePopupMenu();
+        add_pack_items(app, sub, packs, current.as_ref(), base);
+        if !packs.is_empty() {
+            AppendMenuW(sub, MF_SEPARATOR, 0, null());
+        }
+        item(sub, browse, "Browse for a ZIP…", false);
+        AppendMenuW(popup, MF_POPUP, sub as usize, wide(label).as_ptr());
+    }
+    item(popup, ID_MUTE, "Mute\tCtrl+Alt+M", MUTED.load(Ordering::Relaxed));
     let volumes = CreatePopupMenu();
     let current = VOLUME.load(Ordering::Relaxed);
     for v in [10, 25, 40, 55, 70, 85, 100, 150, 200] {
@@ -663,7 +1311,7 @@ unsafe fn menu(window: HWND, app: *mut App) {
             current == v as u32,
         );
     }
-    AppendMenuW(popup, MF_POPUP, volumes as usize, wide("Volume").as_ptr());
+    AppendMenuW(popup, MF_POPUP, volumes as usize, wide("Keyboard volume").as_ptr());
     item(
         popup,
         ID_STARTUP,
@@ -672,19 +1320,20 @@ unsafe fn menu(window: HWND, app: *mut App) {
     );
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
     item(popup, ID_QUIT, "Quit", false);
-    let mut point = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut point);
-    SetForegroundWindow(window);
-    let chosen = TrackPopupMenu(
-        popup,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        point.x,
-        point.y,
-        0,
-        window,
-        null(),
-    ) as usize;
-    DestroyMenu(popup);
+    let chosen = track(window, popup);
+    let picked = (*app)
+        .menu_items
+        .iter()
+        .find(|(id, _)| *id == chosen)
+        .map(|(_, path)| path.clone());
+    (*app).menu_items.clear();
+    (*app).previewed = 0;
+    if let Some(path) = picked {
+        load_as(app, path, chosen >= ID_MOUSE_PACK);
+        sync_ui(app);
+        tray(window, &*app, NIM_MODIFY);
+        return;
+    }
     match chosen {
         ID_OPEN => {
             if let Some(path) = choose_zip(window) {
@@ -699,14 +1348,18 @@ unsafe fn menu(window: HWND, app: *mut App) {
         ID_MUTE => {
             MUTED.fetch_xor(true, Ordering::Relaxed);
         }
-        ID_WINDOW => ui::show(window),
+        ID_WINDOW => {
+            sync_ui(app);
+            ui::show(window);
+        }
         ID_STARTUP => set_start_with_windows(!starts_with_windows()),
         ID_QUIT => {
             DestroyWindow(window);
             return;
         }
-        v if v >= ID_VOLUME => {
+        v if (ID_VOLUME..ID_VOLUME + 201).contains(&v) => {
             VOLUME.store((v - ID_VOLUME) as u32, Ordering::Relaxed);
+            save_sound_settings();
         }
         _ => return,
     }
@@ -747,7 +1400,10 @@ unsafe fn key_event(k: &KBDLLHOOKSTRUCT) {
     let held = &mut (*std::ptr::addr_of_mut!(HELD))[key as usize];
     let repeat = pressed && held.is_some_and(|t| k.time.wrapping_sub(t) < STALE_MS);
     *held = pressed.then_some(k.time);
-    if !repeat && !MUTED.load(Ordering::Relaxed) {
+    if pressed && !repeat {
+        count_key();
+    }
+    if !repeat && !silent() {
         if let Some(tx) = KEYS.get() {
             let _ = tx.send(Msg::Key { key, pressed });
         }
@@ -765,7 +1421,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             WM_MBUTTONUP => (keys::MOUSE_MIDDLE, false),
             _ => return CallNextHookEx(null_mut(), code, wparam, lparam),
         };
-        if !MUTED.load(Ordering::Relaxed) {
+        if !silent() {
             if let Some(tx) = KEYS.get() {
                 let _ = tx.send(Msg::Key { key, pressed });
             }
@@ -814,19 +1470,108 @@ unsafe extern "system" fn window_proc(
         return DefWindowProcW(window, msg, wparam, lparam);
     }
     match msg {
-        // wparam: the settings window, which owns the drop-down.
         WM_CHOOSE | WM_CHOOSE_MOUSE => {
-            let mouse = msg == WM_CHOOSE_MOUSE;
-            let owner = if wparam == 0 { window } else { wparam as HWND };
-            let current = if mouse {
-                (*app).mouse_pack_path.clone()
-            } else {
-                (*app).pack_path.clone()
-            };
-            if let Some(path) = pick_pack(owner, current.as_ref()) {
-                load_as(app, path, mouse);
-                tray(window, &*app, NIM_MODIFY);
+            open_pack_dropdown(app, msg == WM_CHOOSE_MOUSE);
+            return 0;
+        }
+        WM_CHOOSE_MUTED_APPS => {
+            open_muted_apps_dropdown(app);
+            return 0;
+        }
+        WM_CHOOSE_APP_PACKS => {
+            open_app_list_dropdown(app);
+            return 0;
+        }
+        // wparam: item index; lparam: what the drop-down was choosing.
+        WM_DROP_PICK => {
+            drop_picked(window, app, lparam as u32, wparam);
+            return 0;
+        }
+        WM_DROP_HOVER => {
+            if matches!(lparam as u32, DROP_KB_PACK | DROP_MOUSE_PACK | DROP_APP_PACK) {
+                if let Some(Some(path)) = (*app).drop_paths.get(wparam).cloned() {
+                    preview(app, path);
+                }
             }
+            return 0;
+        }
+        // Hovering a pack in the tray menu previews it.
+        WM_MENUSELECT => {
+            let id = wparam & 0xffff;
+            let flags = ((wparam >> 16) & 0xffff) as u32;
+            if flags & MF_POPUP == 0 && id != (*app).previewed {
+                (*app).previewed = id;
+                let path = (*app)
+                    .menu_items
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|(_, p)| p.clone());
+                if let Some(path) = path {
+                    preview(app, path);
+                }
+            }
+            return 0;
+        }
+        WM_BROWSE_PACKS => {
+            ui::set_browse_status("Loading the pack list…");
+            spawn_catalog_fetch(window);
+            return 0;
+        }
+        WM_CATALOG => {
+            let list = *Box::from_raw(lparam as *mut Vec<(String, String)>);
+            ui::set_browse_status("");
+            if wparam == 0 {
+                message("Couldn't load the pack list from GitHub. Check your connection and try again.");
+                return 0;
+            }
+            let installed: HashSet<String> = all_packs()
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                .collect();
+            let items = list
+                .iter()
+                .map(|(name, _)| {
+                    let item = ui::DropItem::new(pack_label(Path::new(name)));
+                    if installed.contains(&name.to_lowercase()) {
+                        item.checked(true).detail("installed").disabled()
+                    } else {
+                        item.detail("download")
+                    }
+                })
+                .collect();
+            (*app).drop_catalog = list;
+            ui::open_dropdown(DROP_CATALOG, "Get more packs", items, false);
+            return 0;
+        }
+        WM_PACK_DOWNLOADED => {
+            let dest = *Box::from_raw(lparam as *mut PathBuf);
+            ui::set_browse_status("");
+            if wparam == 0 {
+                message("The pack could not be downloaded. Check your connection and try again.");
+            } else if load_auto(app, dest.clone()) {
+                tray(window, &*app, NIM_MODIFY);
+            } else {
+                let _ = std::fs::remove_file(&dest);
+            }
+            return 0;
+        }
+        WM_IMPORT => {
+            let paths = *Box::from_raw(lparam as *mut Vec<PathBuf>);
+            import_packs(app, paths);
+            tray(window, &*app, NIM_MODIFY);
+            return 0;
+        }
+        WM_HOTKEY if wparam as i32 == HOTKEY_MUTE => {
+            toggle_mute(window, app);
+            return 0;
+        }
+        WM_TIMER if wparam == TIMER_STATS => {
+            roll_stats(app);
+            return 0;
+        }
+        // Windows is signing out or restarting: keep today's count.
+        WM_ENDSESSION if wparam != 0 => {
+            roll_stats(app);
             return 0;
         }
         WM_SHOW => {
@@ -835,9 +1580,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_TOGGLE_MUTE => {
-            MUTED.fetch_xor(true, Ordering::Relaxed);
-            sync_ui(app);
-            tray(window, &*app, NIM_MODIFY);
+            toggle_mute(window, app);
             return 0;
         }
         WM_TOGGLE_STARTUP => {
@@ -846,7 +1589,26 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_VOLUME => {
-            VOLUME.store(wparam as u32, Ordering::Relaxed);
+            VOLUME.store((wparam as u32).min(200), Ordering::Relaxed);
+            save_sound_settings();
+            sync_ui(app);
+            return 0;
+        }
+        WM_MOUSE_VOLUME => {
+            MOUSE_VOLUME.store((wparam as u32).min(200), Ordering::Relaxed);
+            save_sound_settings();
+            sync_ui(app);
+            return 0;
+        }
+        WM_TOGGLE_PITCH => {
+            PITCH_VARIATION.fetch_xor(true, Ordering::Relaxed);
+            save_sound_settings();
+            sync_ui(app);
+            return 0;
+        }
+        WM_TOGGLE_RELEASE => {
+            SYNTH_RELEASE.fetch_xor(true, Ordering::Relaxed);
+            save_sound_settings();
             sync_ui(app);
             return 0;
         }
@@ -970,6 +1732,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_DESTROY => {
+            roll_stats(app);
             tray(window, &*app, NIM_DELETE);
             PostQuitMessage(0);
             return 0;
@@ -1059,8 +1822,34 @@ pub fn run() {
             auto_update: true,
             update_version: String::new(),
             update_url: String::new(),
+            kb_pack: None,
+            active_kb: None,
+            app_pack_cache: HashMap::new(),
+            kinds: HashMap::new(),
+            preview: None,
+            menu_items: Vec::new(),
+            previewed: 0,
+            muted_apps: Vec::new(),
+            app_packs: Vec::new(),
+            foreground: String::new(),
+            hotkey_ok: false,
+            stats_day: today(),
+            stats: Vec::new(),
+            drop_paths: Vec::new(),
+            drop_apps: Vec::new(),
+            drop_catalog: Vec::new(),
+            pending_app: String::new(),
         }));
         SetWindowLongPtrW(window, GWLP_USERDATA, app as isize);
+        MAIN_WINDOW.store(window as usize, Ordering::Relaxed);
+        load_settings(app);
+        (*app).hotkey_ok = RegisterHotKey(
+            window,
+            HOTKEY_MUTE,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            'M' as u32,
+        ) != 0;
+        SetTimer(window, TIMER_STATS, STATS_EVERY_MS, None);
         tray(window, &*app, NIM_ADD);
 
         // Entries written by older versions lack the flag: rewrite them.
@@ -1077,6 +1866,20 @@ pub fn run() {
             if let Some(path) = crate::persist::mouse_pack() {
                 let _ = load_as(app, path, true);
             }
+        }
+        // Follow the app in front for muted apps and per-app packs.
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if let Some(exe) = exe_of(GetForegroundWindow()) {
+            (*app).foreground = exe;
+            apply_app_rules(app);
         }
         tray(window, &*app, NIM_MODIFY);
         // A sign-in start stays in the tray once the remembered pack is

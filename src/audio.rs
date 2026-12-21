@@ -14,24 +14,56 @@ const PAUSE_AFTER: Duration = Duration::from_millis(1500); // after the last sou
 const CLOSE_AFTER: Duration = Duration::from_secs(30); // also picks up a new default device
 
 pub static VOLUME: AtomicU32 = AtomicU32::new(70); // percent
+/// Mouse-pack volume in percent; SAME_AS_KEYBOARD follows VOLUME.
+pub static MOUSE_VOLUME: AtomicU32 = AtomicU32::new(SAME_AS_KEYBOARD);
+pub const SAME_AS_KEYBOARD: u32 = u32::MAX;
+/// Plays each sound up to 4% faster or slower, so repeats differ.
+pub static PITCH_VARIATION: AtomicBool = AtomicBool::new(false);
+/// For packs with no release sounds: a quiet, higher copy of the press.
+pub static SYNTH_RELEASE: AtomicBool = AtomicBool::new(false);
 
 pub enum Msg {
-    Key { key: u8, pressed: bool },
+    Key {
+        key: u8,
+        pressed: bool,
+    },
     LoadKb(Arc<Pack>),
     LoadMouse(Arc<Pack>),
+    /// Plays one sample from a pack that is not loaded.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Preview(Arc<Pack>),
+}
+
+const KB: u8 = 0;
+const MOUSE: u8 = 1;
+const PREVIEW: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct Play {
+    source: u8, // KB, MOUSE or PREVIEW: which pack the clip came from
+    clip: u16,
+    speed: f32,
+    gain: f32,
 }
 
 #[derive(Clone, Copy)]
 struct Voice {
-    mouse: bool, // which pack the clip came from
-    clip: u16,
+    play: Play,
     pos: u64, // frame position, 32.32 fixed point
+}
+
+fn mouse_volume() -> u32 {
+    match MOUSE_VOLUME.load(Ordering::Relaxed) {
+        SAME_AS_KEYBOARD => VOLUME.load(Ordering::Relaxed),
+        v => v,
+    }
 }
 
 struct Mixer {
     kb: Option<Arc<Pack>>,
     mouse: Option<Arc<Pack>>,
-    incoming: Receiver<(bool, u16)>,
+    preview: Option<Arc<Pack>>,
+    incoming: Receiver<Play>,
     voices: [Option<Voice>; VOICES],
     out_rate: u32,
     out_channels: usize,
@@ -40,7 +72,7 @@ struct Mixer {
 impl Mixer {
     /// Runs on the audio thread: no locks, no allocation.
     fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T]) {
-        while let Ok((mouse, clip)) = self.incoming.try_recv() {
+        while let Ok(play) = self.incoming.try_recv() {
             // Use a free voice, else replace the one that has played longest.
             let slot = self
                 .voices
@@ -51,23 +83,24 @@ impl Mixer {
                         .max_by_key(|&i| self.voices[i].map_or(0, |v| v.pos))
                         .unwrap_or(0)
                 });
-            self.voices[slot] = Some(Voice {
-                mouse,
-                clip,
-                pos: 0,
-            });
+            self.voices[slot] = Some(Voice { play, pos: 0 });
         }
-        let gain = VOLUME.load(Ordering::Relaxed) as f32 / 100.0 / 32768.0;
+        let kb_gain = VOLUME.load(Ordering::Relaxed) as f32 / 100.0;
+        let mouse_gain = mouse_volume() as f32 / 100.0;
         for frame in out.chunks_mut(self.out_channels) {
             let (mut left, mut right) = (0f32, 0f32);
             for slot in &mut self.voices {
                 let Some(v) = slot else { continue };
-                let pack = if v.mouse { &self.mouse } else { &self.kb };
+                let (pack, volume) = match v.play.source {
+                    MOUSE => (&self.mouse, mouse_gain),
+                    PREVIEW => (&self.preview, kb_gain),
+                    _ => (&self.kb, kb_gain),
+                };
                 let Some(pack) = pack else {
                     *slot = None;
                     continue;
                 };
-                let Some(clip) = pack.clips.get(v.clip as usize) else {
+                let Some(clip) = pack.clips.get(v.play.clip as usize) else {
                     *slot = None;
                     continue;
                 };
@@ -87,13 +120,20 @@ impl Mixer {
                 } else {
                     l
                 };
-                left += l;
-                right += r;
-                v.pos += ((clip.rate as u64) << 32) / self.out_rate as u64;
+                let g = volume * v.play.gain;
+                left += l * g;
+                right += r * g;
+                let step = ((clip.rate as u64) << 32) / self.out_rate as u64;
+                v.pos += if v.play.speed == 1.0 {
+                    step
+                } else {
+                    (step as f64 * v.play.speed as f64) as u64
+                };
             }
+            const SCALE: f32 = 1.0 / 32768.0;
             let (l, r) = (
-                (left * gain).clamp(-1.0, 1.0),
-                (right * gain).clamp(-1.0, 1.0),
+                (left * SCALE).clamp(-1.0, 1.0),
+                (right * SCALE).clamp(-1.0, 1.0),
             );
             if frame.len() == 1 {
                 frame[0] = T::from_sample((l + r) * 0.5);
@@ -112,12 +152,16 @@ impl Mixer {
 
 struct Output {
     stream: cpal::Stream,
-    play: SyncSender<(bool, u16)>,
+    play: SyncSender<Play>,
     broken: Arc<AtomicBool>,
     paused: bool,
 }
 
-fn open(kb: Option<Arc<Pack>>, mouse: Option<Arc<Pack>>) -> Result<Output, String> {
+fn open(
+    kb: Option<Arc<Pack>>,
+    mouse: Option<Arc<Pack>>,
+    preview: Option<Arc<Pack>>,
+) -> Result<Output, String> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("no audio output device")?;
@@ -128,6 +172,7 @@ fn open(kb: Option<Arc<Pack>>, mouse: Option<Arc<Pack>>) -> Result<Output, Strin
     let mixer = Mixer {
         kb,
         mouse,
+        preview,
         incoming,
         voices: [None; VOICES],
         out_rate: config.sample_rate.0,
@@ -164,8 +209,8 @@ fn open(kb: Option<Arc<Pack>>, mouse: Option<Arc<Pack>>) -> Result<Output, Strin
     })
 }
 
-fn longest(kb: &Option<Arc<Pack>>, mouse: &Option<Arc<Pack>>) -> Duration {
-    [kb, mouse]
+fn longest(packs: [&Option<Arc<Pack>>; 3]) -> Duration {
+    packs
         .into_iter()
         .flatten()
         .flat_map(|p| p.clips.iter())
@@ -174,12 +219,41 @@ fn longest(kb: &Option<Arc<Pack>>, mouse: &Option<Arc<Pack>>) -> Duration {
         .unwrap_or_default()
 }
 
+/// Sends one sound to the stream, opening or restarting it as needed.
+fn play(
+    output: &mut Option<Output>,
+    packs: [&Option<Arc<Pack>>; 3],
+    sound: Play,
+) {
+    if output
+        .as_ref()
+        .is_some_and(|o| o.broken.load(Ordering::Relaxed))
+    {
+        *output = None;
+    }
+    if output.is_none() {
+        match open(packs[0].clone(), packs[1].clone(), packs[2].clone()) {
+            Ok(o) => *output = Some(o),
+            Err(e) => eprintln!("audio: {e}"),
+        }
+    }
+    if let Some(o) = output {
+        let _ = o.play.try_send(sound);
+        if o.stream.play().is_err() {
+            *output = None;
+        } else {
+            o.paused = false;
+        }
+    }
+}
+
 fn run(inbox: Receiver<Msg>) {
     let mut kb: Option<Arc<Pack>> = None;
     let mut mouse_pack: Option<Arc<Pack>> = None;
+    let mut preview: Option<Arc<Pack>> = None;
     let mut output: Option<Output> = None;
     let mut random = 0x2545_F491u32;
-    let mut tail = Duration::ZERO; // longest clip in either pack
+    let mut tail = Duration::ZERO; // longest clip in any pack
     loop {
         // With no stream open this blocks until a key arrives.
         let wait = output.as_ref().map(|o| {
@@ -197,12 +271,33 @@ fn run(inbox: Receiver<Msg>) {
             Ok(Msg::LoadKb(new)) => {
                 output = None;
                 kb = Some(new);
-                tail = longest(&kb, &mouse_pack);
+                tail = longest([&kb, &mouse_pack, &preview]);
             }
             Ok(Msg::LoadMouse(new)) => {
                 output = None;
                 mouse_pack = Some(new);
-                tail = longest(&kb, &mouse_pack);
+                tail = longest([&kb, &mouse_pack, &preview]);
+            }
+            Ok(Msg::Preview(new)) => {
+                // "A" for a keyboard pack, the left button for a mouse pack.
+                let key = if new.defines_keyboard() {
+                    30
+                } else {
+                    keys::MOUSE_LEFT
+                };
+                let Some(clip) = new.pick(key, true, 0) else {
+                    continue;
+                };
+                output = None;
+                preview = Some(new);
+                tail = longest([&kb, &mouse_pack, &preview]);
+                let sound = Play {
+                    source: PREVIEW,
+                    clip,
+                    speed: 1.0,
+                    gain: 1.0,
+                };
+                play(&mut output, [&kb, &mouse_pack, &preview], sound);
             }
             Ok(Msg::Key { key, pressed }) => {
                 if kb.is_none() && mouse_pack.is_none() {
@@ -211,6 +306,11 @@ fn run(inbox: Receiver<Msg>) {
                 random ^= random << 13;
                 random ^= random >> 17;
                 random ^= random << 5;
+                let speed = if PITCH_VARIATION.load(Ordering::Relaxed) {
+                    0.96 + ((random >> 8) % 81) as f32 / 1000.0
+                } else {
+                    1.0
+                };
                 // Mouse slots prefer the mouse pack, keys the keyboard
                 // pack; either falls back to the other pack's definitions.
                 let picked = if key >= keys::MOUSE_LEFT {
@@ -234,29 +334,30 @@ fn run(inbox: Receiver<Msg>) {
                                 .map(|c| (true, c))
                         })
                 };
+                let mut gain = 1.0;
+                let mut speed = speed;
+                let picked = picked.or_else(|| {
+                    // No release sound in the pack: a soft, higher press.
+                    if pressed || key >= keys::MOUSE_LEFT || !SYNTH_RELEASE.load(Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    gain = 0.35;
+                    speed *= 1.15;
+                    kb.as_ref()
+                        .and_then(|p| p.pick(key, true, random as usize))
+                        .map(|c| (false, c))
+                });
                 let Some((is_mouse, clip)) = picked else {
                     continue;
                 };
-                if output
-                    .as_ref()
-                    .is_some_and(|o| o.broken.load(Ordering::Relaxed))
-                {
-                    output = None;
-                }
-                if output.is_none() {
-                    match open(kb.clone(), mouse_pack.clone()) {
-                        Ok(o) => output = Some(o),
-                        Err(e) => eprintln!("audio: {e}"),
-                    }
-                }
-                if let Some(o) = &mut output {
-                    let _ = o.play.try_send((is_mouse, clip));
-                    if o.stream.play().is_err() {
-                        output = None;
-                    } else {
-                        o.paused = false;
-                    }
-                }
+                let sound = Play {
+                    source: if is_mouse { MOUSE } else { KB },
+                    clip,
+                    speed,
+                    gain,
+                };
+                play(&mut output, [&kb, &mouse_pack, &preview], sound);
             }
             Err(RecvTimeoutError::Timeout) => match &mut output {
                 // Some drivers cannot pause; close the stream for those.

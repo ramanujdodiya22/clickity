@@ -73,3 +73,25 @@ pub fn remember_keyboard(path: &Path) {
 pub fn remember_mouse(path: &Path) {
     write_path(MOUSE_PACK_FILE, path);
 }
+
+/// A saved setting's text, or None if it was never saved.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn setting(name: &str) -> Option<String> {
+    std::fs::read_to_string(config_dir()?.join(name)).ok()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn save_setting(name: &str, value: &str) {
+    let Some(dir) = config_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(name), value);
+    }
+}
+
+/// Where imported and downloaded packs are kept, created on first use.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn user_packs_dir() -> Option<PathBuf> {
+    let dir = config_dir()?.join("packs");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}

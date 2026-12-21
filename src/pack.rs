@@ -377,7 +377,38 @@ fn decode(
     Ok(())
 }
 
+/// A pack's zip with its config read and planned, before any audio is decoded.
+struct Opened {
+    zip: Zip,
+    names: Vec<String>,
+    dir: String,
+    cfg: Value,
+    plan: Plan,
+}
+
+/// Whether a pack defines keyboard keys and whether it defines mouse
+/// buttons, from its config alone (no audio is decoded).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn kinds(path: &Path) -> Result<(bool, bool)> {
+    let plan = open(path)?.plan;
+    let any = |range: std::ops::Range<usize>| {
+        plan.down[range.clone()]
+            .iter()
+            .chain(&plan.up[range])
+            .any(|l| !l.is_empty())
+    };
+    let mouse_start = keys::MOUSE_LEFT as usize;
+    Ok((
+        any(0..mouse_start),
+        any(mouse_start..keys::MOUSE_WHEEL_DOWN as usize + 1),
+    ))
+}
+
 pub fn load(path: &Path) -> Result<Pack> {
+    finish(open(path)?)
+}
+
+fn open(path: &Path) -> Result<Opened> {
     let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("not a valid zip: {e}"))?;
     let names: Vec<String> = (0..zip.len())
@@ -412,7 +443,24 @@ pub fn load(path: &Path) -> Result<Pack> {
     } else {
         plan_v1(&cfg, &mut plan)?;
     }
+    Ok(Opened {
+        zip,
+        names,
+        dir,
+        cfg,
+        plan,
+    })
+}
 
+/// Decodes the planned audio and builds the pack.
+fn finish(opened: Opened) -> Result<Pack> {
+    let Opened {
+        mut zip,
+        names,
+        dir,
+        cfg,
+        plan,
+    } = opened;
     let mut by_file: SourcesByFile = HashMap::new();
     for (i, s) in plan.sources.iter().enumerate() {
         by_file

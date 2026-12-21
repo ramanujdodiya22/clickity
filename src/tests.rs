@@ -66,6 +66,45 @@ fn release_versions_compare() {
 
 #[cfg(windows)]
 #[test]
+fn pack_catalog_keeps_only_safe_zips() {
+    use crate::win::parse_catalog;
+    let body = r#"[
+        {"name":"Creamy-Thock.zip","download_url":"https://raw.example/Creamy-Thock.zip"},
+        {"name":"clickity-icon.ico","download_url":"https://raw.example/clickity-icon.ico"},
+        {"name":"..\\evil.zip","download_url":"https://raw.example/evil.zip"},
+        {"name":"plain.zip","download_url":"http://raw.example/plain.zip"},
+        {"name":"folder","download_url":null}
+    ]"#;
+    assert_eq!(
+        parse_catalog(body),
+        vec![(
+            "Creamy-Thock.zip".to_string(),
+            "https://raw.example/Creamy-Thock.zip".to_string()
+        )]
+    );
+    assert!(parse_catalog("{\"message\":\"Not Found\"}").is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn stats_days_count_from_1970() {
+    use crate::win::day_number;
+    assert_eq!(day_number("1970-01-01"), Some(0));
+    assert_eq!(day_number("2000-03-01"), Some(11_017));
+    assert_eq!(day_number("2026-12-21").zip(day_number("2026-12-14")).map(|(a, b)| a - b), Some(7));
+    assert_eq!(day_number("not a date"), None);
+}
+
+/// Keyboard packs and mouse packs are told apart from config alone.
+#[test]
+fn pack_kinds_split_keyboard_and_mouse() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+    assert_eq!(pack::kinds(&dir.join("G-PRO-Mouse.zip")).map(|k| k.1), Ok(true));
+    assert_eq!(pack::kinds(&dir.join("Creamy-Thock.zip")).map(|k| k.0), Ok(true));
+}
+
+#[cfg(windows)]
+#[test]
 fn checked_ago_reads() {
     use crate::ui::checked_ago;
     assert_eq!(checked_ago(100, 130), "just now");
