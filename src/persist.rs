@@ -74,6 +74,22 @@ pub fn remember_mouse(path: &Path) {
     write_path(MOUSE_PACK_FILE, path);
 }
 
+/// Remembers that keyboard (or mouse) sounds were turned off: the file stays,
+/// empty, so a later launch knows a choice was made.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn forget(mouse: bool) {
+    let Some(dir) = config_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(if mouse { MOUSE_PACK_FILE } else { PACK_FILE }), "");
+    }
+}
+
+/// True once any pack was chosen or turned off, in this run or an earlier one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn has_choice() -> bool {
+    config_dir().is_some_and(|d| d.join(PACK_FILE).exists() || d.join(MOUSE_PACK_FILE).exists())
+}
+
 /// A saved setting's text, or None if it was never saved.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn setting(name: &str) -> Option<String> {

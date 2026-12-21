@@ -52,6 +52,8 @@ static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static AUTO_UPDATE: AtomicBool = AtomicBool::new(true);
 const ID_OPEN: usize = 1;
 const ID_OPEN_MOUSE: usize = 6;
+const ID_KB_OFF: usize = 7;
+const ID_MOUSE_OFF: usize = 8;
 const ID_MUTE: usize = 2;
 const ID_STARTUP: usize = 3;
 const ID_QUIT: usize = 4;
@@ -643,13 +645,20 @@ unsafe fn open_pack_dropdown(app: *mut App, mouse: bool) {
     } else {
         (*app).pack_path.clone()
     };
-    let mut items: Vec<ui::DropItem> = packs
-        .iter()
-        .map(|p| ui::DropItem::new(pack_label(p)).checked(current.as_ref() == Some(p)))
+    // "No sound" first, then the packs, then "Browse…".
+    let mut items = vec![ui::DropItem::new("No sound").checked(current.is_none())];
+    for (i, p) in packs.iter().enumerate() {
+        items.push(
+            ui::DropItem::new(pack_label(p))
+                .checked(current.as_ref() == Some(p))
+                .separated(i == 0),
+        );
+    }
+    items.push(ui::DropItem::new("Browse for a ZIP…").separated(true));
+    (*app).drop_paths = std::iter::once(None)
+        .chain(packs.into_iter().map(Some))
+        .chain(std::iter::once(None))
         .collect();
-    items.push(ui::DropItem::new("Browse for a ZIP…").separated(!packs.is_empty()));
-    (*app).drop_paths = packs.into_iter().map(Some).collect();
-    (*app).drop_paths.push(None);
     let (purpose, row) = if mouse {
         (DROP_MOUSE_PACK, "Mouse pack")
     } else {
@@ -754,6 +763,11 @@ unsafe fn drop_picked(window: HWND, app: *mut App, purpose: u32, index: usize) {
     match purpose {
         DROP_KB_PACK | DROP_MOUSE_PACK => {
             let mouse = purpose == DROP_MOUSE_PACK;
+            if index == 0 {
+                clear_pack(app, mouse);
+                tray(window, &*app, NIM_MODIFY);
+                return;
+            }
             let path = match (&(*app).drop_paths).get(index) {
                 Some(Some(path)) => Some(path.clone()),
                 Some(None) => choose_zip(menu_owner(window)),
@@ -929,9 +943,36 @@ unsafe fn apply_app_rules(app: *mut App) {
     if want == (*app).active_kb {
         return;
     }
-    if let Some(pack) = pack {
-        let _ = (*app).tx.send(Msg::LoadKb(pack));
-        (*app).active_kb = want;
+    match pack {
+        Some(pack) => {
+            let _ = (*app).tx.send(Msg::LoadKb(pack));
+            (*app).active_kb = want;
+        }
+        // Keyboard sounds are off and this app has no pack of its own.
+        None if want.is_none() => {
+            let _ = (*app).tx.send(Msg::Clear { mouse: false });
+            (*app).active_kb = None;
+        }
+        None => {}
+    }
+}
+
+/// Turns keyboard (or mouse) sounds off, and remembers it.
+unsafe fn clear_pack(app: *mut App, mouse: bool) {
+    crate::persist::forget(mouse);
+    if mouse {
+        (*app).mouse_pack_name.clear();
+        (*app).mouse_pack_path = None;
+        let _ = (*app).tx.send(Msg::Clear { mouse: true });
+        ui::set_mouse_pack("", None);
+    } else {
+        (*app).pack_name.clear();
+        (*app).pack_path = None;
+        (*app).kb_pack = None;
+        // Sends Clear unless the app in front has a pack of its own.
+        (*app).active_kb = Some(PathBuf::new());
+        ui::set_keyboard_pack("", None);
+        apply_app_rules(app);
     }
 }
 
@@ -1281,9 +1322,9 @@ unsafe fn menu(window: HWND, app: *mut App) {
     };
     item(popup, ID_WINDOW, "Open Clickity", false);
     // Pack submenus; hovering a pack previews it (WM_MENUSELECT).
-    for (mouse, label, base, browse) in [
-        (false, "Keyboard pack", ID_KB_PACK, ID_OPEN),
-        (true, "Mouse pack", ID_MOUSE_PACK, ID_OPEN_MOUSE),
+    for (mouse, label, base, browse, off) in [
+        (false, "Keyboard pack", ID_KB_PACK, ID_OPEN, ID_KB_OFF),
+        (true, "Mouse pack", ID_MOUSE_PACK, ID_OPEN_MOUSE, ID_MOUSE_OFF),
     ] {
         let packs = matching_packs(app, mouse);
         let packs = &packs[..packs.len().min(PACK_IDS)];
@@ -1293,6 +1334,8 @@ unsafe fn menu(window: HWND, app: *mut App) {
             (*app).pack_path.clone()
         };
         let sub = CreatePopupMenu();
+        item(sub, off, "No sound", current.is_none());
+        AppendMenuW(sub, MF_SEPARATOR, 0, null());
         add_pack_items(app, sub, packs, current.as_ref(), base);
         if !packs.is_empty() {
             AppendMenuW(sub, MF_SEPARATOR, 0, null());
@@ -1335,6 +1378,7 @@ unsafe fn menu(window: HWND, app: *mut App) {
         return;
     }
     match chosen {
+        ID_KB_OFF | ID_MOUSE_OFF => clear_pack(app, chosen == ID_MOUSE_OFF),
         ID_OPEN => {
             if let Some(path) = choose_zip(window) {
                 load_as(app, path, false);
@@ -1885,7 +1929,10 @@ pub fn run() {
         // A sign-in start stays in the tray once the remembered pack is
         // back; with nothing to play, open the window so a pack can be chosen.
         sync_ui(app);
-        let nothing_loaded = (*app).pack_path.is_none() && (*app).mouse_pack_path.is_none();
+        // Sounds deliberately turned off count as a choice.
+        let nothing_loaded = (*app).pack_path.is_none()
+            && (*app).mouse_pack_path.is_none()
+            && !crate::persist::has_choice();
         if !background || nothing_loaded {
             ui::show(window);
         }

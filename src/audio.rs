@@ -32,6 +32,9 @@ pub enum Msg {
     /// Plays one sample from a pack that is not loaded.
     #[cfg_attr(not(windows), allow(dead_code))]
     Preview(Arc<Pack>),
+    /// Turns the keyboard (false) or mouse (true) sounds off.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Clear { mouse: bool },
 }
 
 const KB: u8 = 0;
@@ -276,6 +279,15 @@ fn run(inbox: Receiver<Msg>) {
             Ok(Msg::LoadMouse(new)) => {
                 output = None;
                 mouse_pack = Some(new);
+                tail = longest([&kb, &mouse_pack, &preview]);
+            }
+            Ok(Msg::Clear { mouse }) => {
+                output = None;
+                if mouse {
+                    mouse_pack = None;
+                } else {
+                    kb = None;
+                }
                 tail = longest([&kb, &mouse_pack, &preview]);
             }
             Ok(Msg::Preview(new)) => {
