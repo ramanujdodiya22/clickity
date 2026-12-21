@@ -754,7 +754,7 @@ unsafe fn drop_picked(window: HWND, app: *mut App, purpose: u32, index: usize) {
     match purpose {
         DROP_KB_PACK | DROP_MOUSE_PACK => {
             let mouse = purpose == DROP_MOUSE_PACK;
-            let path = match (*app).drop_paths.get(index) {
+            let path = match (&(*app).drop_paths).get(index) {
                 Some(Some(path)) => Some(path.clone()),
                 Some(None) => choose_zip(menu_owner(window)),
                 None => None,
@@ -765,7 +765,7 @@ unsafe fn drop_picked(window: HWND, app: *mut App, purpose: u32, index: usize) {
             }
         }
         DROP_MUTED_APPS => {
-            let Some(exe) = (*app).drop_apps.get(index).cloned() else {
+            let Some(exe) = (&(*app).drop_apps).get(index).cloned() else {
                 return;
             };
             match (*app).muted_apps.iter().position(|e| *e == exe) {
@@ -779,13 +779,13 @@ unsafe fn drop_picked(window: HWND, app: *mut App, purpose: u32, index: usize) {
             sync_ui(app);
         }
         DROP_APP_LIST => {
-            if let Some(exe) = (*app).drop_apps.get(index).cloned() {
+            if let Some(exe) = (&(*app).drop_apps).get(index).cloned() {
                 open_app_pack_dropdown(app, exe);
             }
         }
         DROP_APP_PACK => {
             let exe = (*app).pending_app.clone();
-            let Some(choice) = (*app).drop_paths.get(index).cloned() else {
+            let Some(choice) = (&(*app).drop_paths).get(index).cloned() else {
                 return;
             };
             (*app).app_packs.retain(|(e, _)| *e != exe);
@@ -797,7 +797,7 @@ unsafe fn drop_picked(window: HWND, app: *mut App, purpose: u32, index: usize) {
             sync_ui(app);
         }
         DROP_CATALOG => {
-            let Some((name, url)) = (*app).drop_catalog.get(index).cloned() else {
+            let Some((name, url)) = (&(*app).drop_catalog).get(index).cloned() else {
                 return;
             };
             match crate::persist::user_packs_dir() {
@@ -1489,7 +1489,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_DROP_HOVER => {
             if matches!(lparam as u32, DROP_KB_PACK | DROP_MOUSE_PACK | DROP_APP_PACK) {
-                if let Some(Some(path)) = (*app).drop_paths.get(wparam).cloned() {
+                if let Some(Some(path)) = (&(*app).drop_paths).get(wparam).cloned() {
                     preview(app, path);
                 }
             }

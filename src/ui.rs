@@ -1290,6 +1290,9 @@ const DROP_GAP: i32 = 6; // between the chip and the drop-down
 const DROP_SLIDE: i32 = 8;
 const DROP_FRAMES: i32 = 8; // 8 x 15 ms
 const DROP_TIMER: usize = 1;
+// Not in the WindowsAndMessaging bindings; as a pattern an undefined name
+// would bind anything, so it is spelled out here.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// One row of a drop-down.
 #[derive(Clone)]
