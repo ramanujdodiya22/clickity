@@ -435,14 +435,14 @@ unsafe fn specs() -> Vec<Spec> {
             label: "Keyboard pack".into(),
             hint: pack_hint.into(),
             subhint: pack_path.clone(),
-            control: Control::Chip("Choose ZIP".into()),
+            control: Control::Chip("Choose sound".into()),
         },
         Spec {
             section: None,
             label: "Mouse pack".into(),
             hint: mouse_hint.into(),
             subhint: mouse_pack_path.clone(),
-            control: Control::Chip("Choose ZIP".into()),
+            control: Control::Chip("Choose sound".into()),
         },
         Spec::new(
             None,
@@ -835,10 +835,10 @@ unsafe extern "system" fn window_proc(
                     InvalidateRect(window, null(), 0);
                 }
                 HIT_CHOOSE => {
-                    PostMessageW(OWNER, WM_CHOOSE, 0, 0);
+                    PostMessageW(OWNER, WM_CHOOSE, window as WPARAM, 0);
                 }
                 HIT_CHOOSE_MOUSE => {
-                    PostMessageW(OWNER, WM_CHOOSE_MOUSE, 0, 0);
+                    PostMessageW(OWNER, WM_CHOOSE_MOUSE, window as WPARAM, 0);
                 }
                 HIT_MUTE => {
                     PostMessageW(OWNER, WM_TOGGLE_MUTE, 0, 0);

@@ -481,6 +481,68 @@ unsafe fn load_auto(app: *mut App, path: PathBuf) -> bool {
     }
 }
 
+/// The packs the installer puts in the `sounds` folder beside the exe.
+fn bundled_packs() -> Vec<PathBuf> {
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("sounds")))
+    else {
+        return Vec::new();
+    };
+    let mut packs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")))
+        .collect();
+    packs.sort();
+    packs
+}
+
+/// A drop-down at the cursor: the bundled packs, then "Browse…" for any
+/// other zip. `current` is ticked.
+unsafe fn pick_pack(owner: HWND, current: Option<&PathBuf>) -> Option<PathBuf> {
+    const ID_BROWSE: usize = 1;
+    const ID_FIRST_PACK: usize = 2;
+    let packs = bundled_packs();
+    let popup = CreatePopupMenu();
+    for (i, path) in packs.iter().enumerate() {
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().replace(['-', '_'], " "))
+            .unwrap_or_default();
+        let checked = if current == Some(path) { MF_CHECKED } else { 0 };
+        AppendMenuW(
+            popup,
+            MF_STRING | checked,
+            ID_FIRST_PACK + i,
+            wide(name).as_ptr(),
+        );
+    }
+    if !packs.is_empty() {
+        AppendMenuW(popup, MF_SEPARATOR, 0, null());
+    }
+    AppendMenuW(popup, MF_STRING, ID_BROWSE, wide("Browse for a ZIP…").as_ptr());
+    let mut point = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut point);
+    SetForegroundWindow(owner);
+    let chosen = TrackPopupMenu(
+        popup,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        point.x,
+        point.y,
+        0,
+        owner,
+        null(),
+    ) as usize;
+    DestroyMenu(popup);
+    match chosen {
+        ID_BROWSE => choose_zip(owner),
+        n if n >= ID_FIRST_PACK => packs.into_iter().nth(n - ID_FIRST_PACK),
+        _ => None,
+    }
+}
+
 unsafe fn choose_zip(owner: HWND) -> Option<PathBuf> {
     let mut file = [0u16; 2048];
     let filter: Vec<u16> = "Sound pack (*.zip)\0*.zip\0\0".encode_utf16().collect();
@@ -752,16 +814,17 @@ unsafe extern "system" fn window_proc(
         return DefWindowProcW(window, msg, wparam, lparam);
     }
     match msg {
-        WM_CHOOSE => {
-            if let Some(path) = choose_zip(window) {
-                load_as(app, path, false);
-                tray(window, &*app, NIM_MODIFY);
-            }
-            return 0;
-        }
-        WM_CHOOSE_MOUSE => {
-            if let Some(path) = choose_zip(window) {
-                load_as(app, path, true);
+        // wparam: the settings window, which owns the drop-down.
+        WM_CHOOSE | WM_CHOOSE_MOUSE => {
+            let mouse = msg == WM_CHOOSE_MOUSE;
+            let owner = if wparam == 0 { window } else { wparam as HWND };
+            let current = if mouse {
+                (*app).mouse_pack_path.clone()
+            } else {
+                (*app).pack_path.clone()
+            };
+            if let Some(path) = pick_pack(owner, current.as_ref()) {
+                load_as(app, path, mouse);
                 tray(window, &*app, NIM_MODIFY);
             }
             return 0;

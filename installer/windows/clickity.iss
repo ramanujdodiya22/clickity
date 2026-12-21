@@ -34,6 +34,8 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\clickity.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Built-in sound packs, listed in the app's pack drop-down.
+Source: "..\..\assets\*.zip"; DestDir: "{app}\sounds"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Clickity"; Filename: "{app}\clickity.exe"
